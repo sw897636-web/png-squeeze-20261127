@@ -455,22 +455,10 @@ function deflateSplit(data, chunkSize) {
 const Z9 = { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY };
 const SPLIT_SIZES = [65536, 262144, 524288];
 
-async function encodeImage(rgba, width, height) {
-  let best = null;
-  for (const form of formsOf(rgba)) {
-    const chunks = chunkBytesOf(form);
-    for (const choice of form.filters) {
-      const raw = filteredData(form.samples, width, height, form.bpp, choice);
-      const zlib = deflateSync(raw, Z9);
-      const bytes = zlib.length + chunks;
-      if (best === null || bytes < best.bytes) {
-        best = { form, raw, zlib, bytes };
-      }
-    }
-  }
-  // Polish the winner: the FILTERED and RLE strategies, and forced block
-  // boundaries at three chunk sizes; the smallest stream wins.
-  const chunks = chunkBytesOf(best.form);
+// Polish one candidate stream: the FILTERED and RLE strategies, and forced
+// block boundaries at three chunk sizes; returns the improved candidate.
+async function polish(candidate, chunks) {
+  let best = candidate;
   for (const strategy of [constants.Z_FILTERED, constants.Z_RLE]) {
     const zlib = deflateSync(best.raw, { level: 9, memLevel: 9, strategy });
     if (zlib.length + chunks < best.bytes) {
@@ -482,6 +470,34 @@ async function encodeImage(rgba, width, height) {
     if (zlib.length + chunks < best.bytes) {
       best = { form: best.form, raw: best.raw, zlib, bytes: zlib.length + chunks };
     }
+  }
+  return best;
+}
+
+async function encodeImage(rgba, width, height) {
+  let best = null;
+  let second = null;
+  for (const form of formsOf(rgba)) {
+    const chunks = chunkBytesOf(form);
+    for (const choice of form.filters) {
+      const raw = filteredData(form.samples, width, height, form.bpp, choice);
+      const zlib = deflateSync(raw, Z9);
+      const bytes = zlib.length + chunks;
+      const cand = { form, raw, zlib, bytes };
+      if (best === null || bytes < best.bytes) {
+        second = best;
+        best = cand;
+      } else if (second === null || bytes < second.bytes) {
+        second = cand;
+      }
+    }
+  }
+  // Polish the winner, and the runner-up when it is close enough that the
+  // polish could let it win (split gains run to about 2.6%).
+  best = await polish(best, chunkBytesOf(best.form));
+  if (second !== null && second.bytes <= best.bytes * 1.03) {
+    const polishedSecond = await polish(second, chunkBytesOf(second.form));
+    if (polishedSecond.bytes < best.bytes) best = polishedSecond;
   }
   const out = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
   if (best.form.plte !== null) out.push(['PLTE', best.form.plte]);
